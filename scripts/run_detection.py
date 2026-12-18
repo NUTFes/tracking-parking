@@ -10,7 +10,10 @@ import argparse
 import math
 import os
 import platform
+import shutil
+import signal
 import sys
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -22,7 +25,9 @@ from tracking_parking.config import Config
 from tracking_parking.detection.line_crossing import LineCrossingDetector, get_vehicle_point
 from tracking_parking.detection.tracker import VehicleTracker
 from tracking_parking.output.video_writer import VideoAnnotator
+from tracking_parking.output.video_recorder import SEGMENT_PATTERN, open_recorder
 from tracking_parking.output.event_logger import EventLogger
+from tracking_parking.common.camera import apply_camera_capture_settings as apply_capture_settings
 from tracking_parking.common.frame_stats import compute_timing_stats
 from tracking_parking.common.time_windows import frames_from_seconds
 from tracking_parking.common.frame_timing import (
@@ -61,6 +66,85 @@ from tracking_parking.api.settings import ApiSettings, is_local_network_url
 
 WEBCAM_FPS = 30.0
 CROSSING_METHOD = "hysteresis_v1"  # W&B上でPre/Post-3bのrunを区別する固定タグ(可変設定ではない)
+
+
+def compute_stream_time_sec(
+    *, is_camera_input: bool, frame_id: int, fps: float, elapsed_sec: float
+) -> float:
+    """時間窓（Line1とLine2の対応付け、trackのクリーンアップ）の判定に使う
+    ストリーム時刻(秒)を返す。
+
+    動画ファイルでは frame_id / fps が厳密なストリーム時刻になる。全フレームを
+    順に処理するため、処理が何秒かかろうと映像内の経過は変わらない。
+
+    カメラでは違う。処理が撮影レートに追いつかないとドライバのバッファ（4枚）で
+    古いフレームが捨てられるため、処理したフレーム数は実際の経過より少ない。
+    30fps宣言のカメラを実測14fpsで処理すると frame_id / fps は実経過の半分以下に
+    なり、「3秒」の窓が実時間で6秒以上に伸びる。カメラだけ実時刻を使う。
+
+    Args:
+        is_camera_input: カメラ入力ならTrue
+        frame_id: 現在のフレーム番号（動画入力でのみ使う）
+        fps: 動画のfps（動画入力でのみ使う）
+        elapsed_sec: 処理開始からの実経過秒（カメラ入力でのみ使う）
+    """
+    if is_camera_input:
+        return elapsed_sec
+    return frame_id / fps if fps > 0 else 0.0
+
+
+def build_recording_target(output_dir: str, video_path, *, segment_mb: int,
+                           started_at: datetime) -> tuple:
+    """録画の出力先と1本あたりの上限バイト数を決める。
+
+    カメラ入力は実行開始時刻のディレクトリへ分割して書く。以前は
+    'annotated_camera.mp4' の固定名で、起動するたびに前回の録画を上書きして
+    いた。本番で録り続ける用途では、これは黙って証跡を失う。
+
+    動画ファイル入力は従来どおり単一ファイルにする。入力が有限で、名前が
+    入力に紐づいているほうが扱いやすく、分割の動機（落ちたときに失う範囲を
+    限る）も当てはまらないため。
+
+    Args:
+        output_dir: 出力ディレクトリ
+        video_path: 入力（strなら動画ファイル、intならカメラID）
+        segment_mb: 1本あたりの上限(MB)。0で分割しない。
+        started_at: 実行開始時刻。カメラ入力のディレクトリ名に使う。
+
+    Returns:
+        (出力パス, 1本あたりの上限バイト数)。分割しないときは上限0。
+    """
+    videos_dir = os.path.join(output_dir, "videos")
+
+    if isinstance(video_path, str):
+        os.makedirs(videos_dir, exist_ok=True)
+        return os.path.join(videos_dir, f"annotated_{Path(video_path).name}"), 0
+
+    if segment_mb <= 0:
+        # 分割しない指定でも、固定名による上書きは避ける。
+        os.makedirs(videos_dir, exist_ok=True)
+        stamp = started_at.strftime("%Y%m%d_%H%M%S")
+        return os.path.join(videos_dir, f"annotated_camera_{stamp}.mp4"), 0
+
+    run_dir = os.path.join(
+        videos_dir, f"camera_{started_at.strftime('%Y%m%d_%H%M%S')}"
+    )
+    os.makedirs(run_dir, exist_ok=True)
+    return os.path.join(run_dir, SEGMENT_PATTERN), segment_mb * 1024 * 1024
+
+
+def apply_camera_capture_settings(cap, config: Config) -> None:
+    """Configのカメラ設定をキャプチャへ要求する。
+
+    実処理は common/camera.py に置いている。setup_lines.py がライン設定に
+    使うフレームを、この検知ループと同じ解像度で掴む必要があるため。
+    """
+    apply_capture_settings(
+        cap,
+        width=config.camera_width,
+        height=config.camera_height,
+        fourcc=config.camera_fourcc,
+    )
 
 
 @dataclass(frozen=True)
@@ -108,8 +192,8 @@ LINE_CONDITION_KEYS = (
     "margin_px",
     "endpoint_margin_px",
     "crossing_method",
-    "max_frame_gap",
-    "cleanup_threshold",
+    "max_frame_gap_sec",
+    "cleanup_threshold_sec",
     "tracker_reset",
     "log_interval_sec",
     "yolo_conf",
@@ -127,6 +211,7 @@ LINE_CONDITION_KEYS = (
     "save_video",
     "save_logs",
     "show_display",
+    "video_encoder",
     "timing_schema_version",
     "git_sha",
     "git_dirty",
@@ -187,7 +272,12 @@ def process_video(
         print(f"エラー: 動画を開けません: {video_path}")
         return
 
+    is_camera_input = not isinstance(video_path, str)
+    if is_camera_input:
+        apply_camera_capture_settings(cap, config)
+
     # 動画情報を取得
+    # カメラの場合、ここで読む値は「要求した値」ではなくドライバが受理した実測値。
     fps = cap.get(cv2.CAP_PROP_FPS) or WEBCAM_FPS
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -195,19 +285,38 @@ def process_video(
 
     print(f"✓ 動画情報: {width}x{height} @ {fps}fps, {total_frames}フレーム")
 
-    # 時間窓（秒）をこの動画のfpsにおけるフレーム数へ変換する。
-    max_frame_gap = frames_from_seconds(config.max_frame_gap_sec, fps)
-    cleanup_threshold = frames_from_seconds(config.cleanup_threshold_sec, fps)
+    # 要求が丸められたら黙って進まない。ライン座標がこの解像度前提で設定されて
+    # いるため、気づかないまま走らせると検知位置が静かにずれる。
+    if (
+        is_camera_input
+        and config.camera_width is not None
+        and (width, height) != (config.camera_width, config.camera_height)
+    ):
+        print(
+            f"[WARN] カメラが要求解像度を受理しませんでした: "
+            f"要求 {config.camera_width}x{config.camera_height} → 実際 {width}x{height}"
+            + (
+                ""
+                if config.camera_fourcc
+                else "（CAMERA_FOURCC=MJPG の指定が必要な場合があります）"
+            )
+        )
+
+    # 時間窓は秒のままトラッカーへ渡し、判定にはストリーム時刻を使う（stream_time_sec）。
+    # 換算後のフレーム数は記録のためだけに残す（動画入力でのみ意味を持つ）。
+    max_frame_gap = frames_from_seconds(config.max_frame_gap_sec, fps) if not is_camera_input else None
+    cleanup_threshold = frames_from_seconds(config.cleanup_threshold_sec, fps) if not is_camera_input else None
 
     # トラッカーを初期化
     tracker = VehicleTracker(
-        max_frame_gap=max_frame_gap,
-        cleanup_threshold=cleanup_threshold
+        max_gap_sec=config.max_frame_gap_sec,
+        cleanup_threshold_sec=config.cleanup_threshold_sec
     )
     print(
         f"✓ トラッカー初期化: "
-        f"max_frame_gap={max_frame_gap}フレーム({config.max_frame_gap_sec}秒), "
-        f"cleanup={cleanup_threshold}フレーム({config.cleanup_threshold_sec}秒) @ {fps}fps"
+        f"max_frame_gap={config.max_frame_gap_sec}秒, "
+        f"cleanup={config.cleanup_threshold_sec}秒 "
+        f"({'実時刻' if is_camera_input else f'frame_id/{fps}fps'}基準)"
     )
 
     # ライン交差検知器を初期化
@@ -236,25 +345,53 @@ def process_video(
     out = None
     output_video_path = None
     if config.save_video:
-        os.makedirs(os.path.join(output_dir, "videos"), exist_ok=True)
-        output_video_path = os.path.join(
+        output_video_path, segment_bytes = build_recording_target(
             output_dir,
-            "videos",
-            f"annotated_{Path(str(video_path)).name if isinstance(video_path, str) else 'camera.mp4'}"
+            video_path,
+            segment_mb=config.video_segment_mb,
+            started_at=datetime.now().astimezone(),
         )
-        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-        out = cv2.VideoWriter(output_video_path, fourcc, fps, (width, height))
-        print(f"✓ 出力動画: {output_video_path}")
+        # ここはtry:の外なので、例外が出るとfinallyのcap.release()が飛ぶ。
+        # VIDEO_ENCODER=nvencを指定したが使えない場合にValueErrorが出るため、
+        # 明示的に後片付けしてから投げ直す。
+        try:
+            out = open_recorder(
+                output_video_path,
+                width=width, height=height, fps=fps,
+                encoder=config.video_encoder,
+                segment_bytes=segment_bytes,
+                max_segments=config.video_max_segments,
+            )
+        except Exception:
+            cap.release()
+            raise
+        print(f"✓ 出力動画: {output_video_path} (encoder={out.name})")
+        if segment_bytes:
+            free_gb = shutil.disk_usage(os.path.dirname(output_video_path)).free / 1024**3
+            keep = (f"最大{config.video_max_segments}本"
+                    if config.video_max_segments else "本数制限なし")
+            print(f"  分割: {config.video_segment_mb}MBごと / {keep} / 空き{free_gb:.1f}GB")
+            if config.video_max_segments:
+                # 保持数を有効にするとファイル名が循環する（splitmuxsinkの
+                # max-filesがリングバッファ）。名前の順に読むと時系列を誤る。
+                print("  [注意] 保持数を有効にしたためファイル名は循環します。"
+                      "時系列はmtimeか焼き込んだJSTで判断してください")
+                need_gb = (config.video_segment_mb * config.video_max_segments) / 1024
+                if need_gb > free_gb:
+                    print(f"  [WARN] 保持数ぶんの容量が足りません: "
+                          f"必要{need_gb:.1f}GB > 空き{free_gb:.1f}GB")
 
     print("\n処理開始...\n")
 
     input_type = "file" if isinstance(video_path, str) else "camera"
     dataset = Path(str(video_path)).stem if isinstance(video_path, str) else f"camera_{video_path}"
+    # 表示名と記録に使う。トラッカーの判定単位は秒なので、ここも秒を出す。
+    # 換算後のフレーム数は下のrun_configへ参考値として別途残す。
     exp_params = {
-        "cleanup_threshold": cleanup_threshold,
+        "cleanup_threshold_sec": config.cleanup_threshold_sec,
         "margin_px": config.margin_px,
         "endpoint_margin_px": config.endpoint_margin_px,
-        "max_frame_gap": max_frame_gap,
+        "max_frame_gap_sec": config.max_frame_gap_sec,
         "crossing_method": CROSSING_METHOD,
     }
     reproducibility = collect_reproducibility_info()
@@ -274,6 +411,12 @@ def process_video(
         "frame_width": width,
         "frame_height": height,
         "source_fps": float(fps),
+        # 要求値も残す。frame_width/heightは実測値なので、両方ないと
+        # 「指定したのに丸められた」のか「指定していない」のかが後から分からない。
+        # 結果に効くのは実測値のほうなので、condition_keyへは入れない。
+        "camera_width_requested": config.camera_width if is_camera_input else None,
+        "camera_height_requested": config.camera_height if is_camera_input else None,
+        "camera_fourcc_requested": config.camera_fourcc if is_camera_input else None,
         "vehicle_classes": config.vehicle_classes,
         "method": config.method,
         "tracker_reset": True,
@@ -287,13 +430,19 @@ def process_video(
         "tracker_config_sha256": sha256_file(runtime.yolo_tracker),
         "warmup_frames": runtime.warmup_frames,
         "save_video": config.save_video,
+        # 要求値と実際に選ばれたエンコーダの両方を残す。autoは機体によって
+        # 解決先が変わり（NVENCの有無）、output_msが変わるため。
+        "video_encoder_requested": config.video_encoder,
+        "video_encoder": out.name if out is not None else None,
+        "video_segment_mb": config.video_segment_mb,
+        "video_max_segments": config.video_max_segments,
         "save_logs": config.save_logs,
         "show_display": config.show_display,
         "timing_schema_version": TIMING_SCHEMA_VERSION,
-        # 秒（仕様）と、上のexp_params側に入る変換後のフレーム数（実際の挙動）を
-        # 両方残す。condition_keyに入るのはフレーム数のほう。
-        "max_frame_gap_sec": config.max_frame_gap_sec,
-        "cleanup_threshold_sec": config.cleanup_threshold_sec,
+        # 換算後のフレーム数は参考値。動画入力では frame_id/fps がそのまま
+        # ストリーム時刻なので秒と1対1に対応するが、カメラでは対応しないためNone。
+        "max_frame_gap_frames": max_frame_gap,
+        "cleanup_threshold_frames": cleanup_threshold,
         **exp_params,
         **reproducibility,
         **build_ground_truth_config(gt),
@@ -325,10 +474,15 @@ def process_video(
     prev_count_in = 0
     prev_count_out = 0
     synchronize_model = model_synchronizer(model, runtime.yolo_device)
+    # カメラ入力でストリーム時刻の起点に使う。動画入力では使わない。
+    stream_t0 = time.monotonic()
     exit_code = 0
     # try:の外で例外が出るとfinallyのapi.shutdown()がNameErrorになるため、
     # ApiRuntime.create()より先にNoneで初期化しておく。
     api: ApiRuntime | None = None
+    # 同じ理由でSIGINTハンドラの退避先も先に用意する。ループ到達前に例外が
+    # 出ると、finallyのsignal.signal()がNameErrorになるため。
+    previous_sigint = None
 
     try:
         # API送信ランタイムを組み立てる。送信ガード（カメラ入力 かつ
@@ -345,6 +499,26 @@ def process_video(
         )
         api.start()
 
+        # SIGINTは既定だとフレーム処理の途中でKeyboardInterruptを投げるため、
+        # ループ後のログ保存（save_json/save_csv）・マニフェスト・サマリー出力が
+        # まるごと飛ばされる。run_production.shは「停止はCtrl+C」と案内しており、
+        # 案内どおりに止めるとイベントログが残らない状態だった。
+        # フラグを立ててフレーム境界で抜け、後片付けを通常経路へ通す。
+        # ハンドラは即座に既定へ戻すので、2回目のCtrl+Cは従来どおり即時終了する。
+        interrupted = False
+
+        def _handle_sigint(signum, frame_):
+            nonlocal interrupted
+            interrupted = True
+            signal.signal(signal.SIGINT, previous_sigint)
+            print(
+                "\n停止要求を受け付けました。"
+                "現在のフレームを処理してから終了します（もう一度Ctrl+Cで即時終了）",
+                flush=True,
+            )
+
+        previous_sigint = signal.signal(signal.SIGINT, _handle_sigint)
+
         while cap.isOpened():
             with elapsed_timer() as end_to_end_timer:
                 with elapsed_timer() as read_timer:
@@ -354,6 +528,13 @@ def process_video(
                 frame_read_at = datetime.now().astimezone()
                 if not ret:
                     break
+
+                stream_time_sec = compute_stream_time_sec(
+                    is_camera_input=is_camera_input,
+                    frame_id=frame_id,
+                    fps=fps,
+                    elapsed_sec=time.monotonic() - stream_t0,
+                )
 
                 # 2.1 YOLO検知+トラッキング。CPU化までを共通推論区間に含める。
                 with elapsed_timer(synchronize_model) as inference_timer:
@@ -381,7 +562,7 @@ def process_video(
                 with elapsed_timer() as counting_timer:
                     for track_id, bbox in detections:
                         vehicle_point = get_vehicle_point(bbox)
-                        state = tracker.update(track_id, vehicle_point, frame_id)
+                        state = tracker.update(track_id, vehicle_point, stream_time_sec)
 
                         line1_result = detector.update_line1_crossing(
                             state.line1_transition, state.curr_point
@@ -405,11 +586,11 @@ def process_video(
                             if line_name == "line1":
                                 if not state.counted:
                                     state.record_line1_crossing(
-                                        result.direction, frame_id
+                                        result.direction, stream_time_sec
                                     )
                             else:
                                 state.record_line2_crossing(
-                                    result.direction, frame_id
+                                    result.direction, stream_time_sec
                                 )
                         if tracker.should_count_event(state):
                             event_type = tracker.mark_as_counted(track_id)
@@ -421,7 +602,7 @@ def process_video(
                                 "confidence": state.confidence,
                                 "line2_crossed": state.line2_direction is not None,
                             })
-                    tracker.cleanup_stale_tracks(frame_id)
+                    tracker.cleanup_stale_tracks(stream_time_sec)
 
                 core_ms = inference_timer.elapsed_ms + counting_timer.elapsed_ms
                 quit_requested = False
@@ -433,7 +614,7 @@ def process_video(
                         if state is not None:
                             state.pending_event_id = event_id
                     # event_idを割り当ててからconfidenceをイベントへ反映する必要がある。
-                    confidence_updates = tracker.resolve_pending_confidences(frame_id)
+                    confidence_updates = tracker.resolve_pending_confidences(stream_time_sec)
                     for update in confidence_updates:
                         if not event_logger.update_confidence(
                             update.event_id,
@@ -449,8 +630,12 @@ def process_video(
                                 event["confidence"] = update.confidence
                                 event["line2_crossed"] = update.line2_crossed
                     if config.save_video or config.show_display:
+                        # frame_read_at はAPIへ送る detected_at と同じ値。
+                        # 動画に焼き込む時刻をイベント記録と一致させるため、
+                        # ここで別に now() を取らない。
                         annotated_frame = annotator.annotate_frame(
-                            frame, tracker, frame_id, core_ms
+                            frame, tracker, frame_id, core_ms,
+                            captured_at=frame_read_at,
                         )
                     else:
                         annotated_frame = frame
@@ -477,7 +662,7 @@ def process_video(
             count_in = summary["total_in"]
             count_out = summary["total_out"]
             count_changed = count_in != prev_count_in or count_out != prev_count_out
-            t_rel_sec = frame_id / fps if fps > 0 else 0.0
+            t_rel_sec = stream_time_sec
             if should_log_frame(t_rel_sec, next_log_sec, count_changed):
                 wandb_logger.log_frame(
                     step=frame_id,
@@ -520,7 +705,7 @@ def process_video(
                 )
 
             frame_id += 1
-            if quit_requested:
+            if quit_requested or interrupted:
                 print("\nユーザーによる中断")
                 break
 
@@ -604,6 +789,8 @@ def process_video(
         exit_code = 1
         raise
     finally:
+        if previous_sigint is not None:
+            signal.signal(signal.SIGINT, previous_sigint)
         cap.release()
         if out:
             out.release()
