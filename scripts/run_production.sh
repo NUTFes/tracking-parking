@@ -47,4 +47,4 @@ echo
 # -u を付けるのは、パイプへ流すと出力がバッファに溜まり、落ちたときに
 # 何も残らないため。
 exec "$PYTHON" -u scripts/run_detection.py \
-  --camera "$CAMERA" --env "$DETECT_ENV" "$@" 2>&1 | tee -a "$LOG_FILE"
+  --camera "$CAMERA" --env "$DETECT_ENV" "$@" 2>&1 | tee -i -a "$LOG_FILE"
