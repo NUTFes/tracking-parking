@@ -1,13 +1,61 @@
 """
 アノテーション動画生成モジュール
 検知結果を可視化した動画を生成
+
+フレームへ焼き込む文字列はすべてASCIIで書く。cv2.putTextが使うHersheyフォントは
+ASCIIしか持たず、非ASCIIは1文字ずつ'?'として描かれるため（"Line1 (入口側)" は
+"Line1 (???)" になる）。この環境のOpenCVはfreetypeモジュールを含まないので、
+TTFでの描画に切り替える手も使えない。日本語を出したい説明は、フレームではなく
+端末の出力側に置く。
 """
 
 import cv2
 import numpy as np
-from typing import Dict, Tuple
+from datetime import datetime, timedelta, timezone
+from typing import Dict, Optional, Tuple
 from tracking_parking.config import Line
 from tracking_parking.detection.tracker import VehicleTracker, VehicleState
+
+# フレームへ焼き込むライン名（ASCII限定。理由はモジュールのdocstring）
+LINE1_LABEL = "Line1 (entry)"
+LINE2_LABEL = "Line2 (lot)"
+
+# 日本標準時。夏時間が無いため固定オフセットで厳密に表せる。
+# datetime.astimezone()（機体のタイムゾーン依存）ではなくこれへ変換するのは、
+# 機体の設定がUTCのままでも動画には日本時刻を焼き込むため。事後分析では
+# この時刻がイベント記録との突合の手がかりになる。
+JST = timezone(timedelta(hours=9))
+
+
+def format_jst(moment: datetime) -> str:
+    """時刻を日本標準時のASCII文字列にする。
+
+    秒まで出すのは、事後分析でイベント記録（APIへ送るdetected_at）と
+    動画の位置を突き合わせるのに秒が要るため。
+    """
+    return moment.astimezone(JST).strftime("%Y-%m-%d %H:%M:%S JST")
+
+
+def build_overlay_lines(summary: Dict, frame_id: int, processing_time_ms: float,
+                        captured_at: Optional[datetime] = None) -> list:
+    """オーバーレイに出す行を組み立てる。
+
+    描画から切り離しているのは、フレームへ焼き込む文字列がASCIIに収まっている
+    かをテストで確認できるようにするため（非ASCIIは'?'になるだけで例外が出ない）。
+    """
+    lines = []
+    if captured_at is not None:
+        lines.append(format_jst(captured_at))
+    lines += [
+        f"Frame: {frame_id}",
+        f"IN: {summary['total_in']}  OUT: {summary['total_out']}",
+        f"Parked: {summary['current_parked']}",
+        f"High: {summary['high_confidence_events']}  "
+        f"Normal: {summary['normal_confidence_events']}",
+        f"Active: {summary['active_tracks']}",
+        f"Time: {processing_time_ms:.1f}ms",
+    ]
+    return lines
 
 
 class VideoAnnotator:
@@ -60,7 +108,7 @@ class VideoAnnotator:
         )
         self._draw_text_with_background(
             frame,
-            "Line1 (入口側)",
+            LINE1_LABEL,
             (line1_mid[0], line1_mid[1] - 10),
             self.COLOR_LINE1
         )
@@ -80,7 +128,7 @@ class VideoAnnotator:
         )
         self._draw_text_with_background(
             frame,
-            "Line2 (駐車場側)",
+            LINE2_LABEL,
             (line2_mid[0], line2_mid[1] - 10),
             self.COLOR_LINE2
         )
@@ -138,7 +186,8 @@ class VideoAnnotator:
                           frame: np.ndarray,
                           tracker: VehicleTracker,
                           frame_id: int,
-                          processing_time_ms: float) -> np.ndarray:
+                          processing_time_ms: float,
+                          captured_at: Optional[datetime] = None) -> np.ndarray:
         """
         カウント情報をオーバーレイ表示
 
@@ -147,29 +196,24 @@ class VideoAnnotator:
             tracker: VehicleTracker
             frame_id: フレーム番号
             processing_time_ms: 処理時間(ms)
+            captured_at: フレームを取得した時刻。省略時は時刻行を出さない。
 
         Returns:
             np.ndarray: オーバーレイ表示後のフレーム
         """
         summary = tracker.get_summary()
+        texts = build_overlay_lines(
+            summary, frame_id, processing_time_ms, captured_at
+        )
 
-        # 背景を半透明の黒で描画
-        overlay = frame.copy()
-        cv2.rectangle(overlay, (10, 10), (350, 180), self.COLOR_BG, -1)
-        cv2.addWeighted(overlay, 0.7, frame, 0.3, 0, frame)
-
-        # 統計情報を表示
+        # 背景を半透明の黒で描画。高さは行数から決める（固定値にすると行を
+        # 足したときに文字が枠の外へはみ出す）。
         y = 35
         line_height = 25
-
-        texts = [
-            f"Frame: {frame_id}",
-            f"IN: {summary['total_in']}  OUT: {summary['total_out']}",
-            f"Parked: {summary['current_parked']}",
-            f"High: {summary['high_confidence_events']}  Normal: {summary['normal_confidence_events']}",
-            f"Active: {summary['active_tracks']}",
-            f"Time: {processing_time_ms:.1f}ms"
-        ]
+        box_bottom = y + line_height * len(texts) - line_height + 20
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (10, 10), (350, box_bottom), self.COLOR_BG, -1)
+        cv2.addWeighted(overlay, 0.7, frame, 0.3, 0, frame)
 
         for text in texts:
             cv2.putText(
@@ -189,7 +233,8 @@ class VideoAnnotator:
                       frame: np.ndarray,
                       tracker: VehicleTracker,
                       frame_id: int,
-                      processing_time_ms: float = 0.0) -> np.ndarray:
+                      processing_time_ms: float = 0.0,
+                      captured_at: Optional[datetime] = None) -> np.ndarray:
         """
         フレームに全てのアノテーションを追加
 
@@ -198,6 +243,7 @@ class VideoAnnotator:
             tracker: VehicleTracker
             frame_id: フレーム番号
             processing_time_ms: 処理時間(ms)
+            captured_at: フレームを取得した時刻。省略時は時刻行を出さない。
 
         Returns:
             np.ndarray: アノテーション後のフレーム
@@ -216,7 +262,8 @@ class VideoAnnotator:
             annotated,
             tracker,
             frame_id,
-            processing_time_ms
+            processing_time_ms,
+            captured_at
         )
 
         return annotated

@@ -5,8 +5,80 @@
 
 import os
 from dataclasses import dataclass
-from typing import Tuple
+from typing import Optional, Tuple
 from dotenv import load_dotenv
+
+from tracking_parking.output.video_recorder import ENCODER_CHOICES
+
+
+def _optional_int_env(name: str) -> Optional[int]:
+    """未設定ならNone、設定されていればintで返す。
+
+    空文字はNone扱いにする（.envでキーだけ残して値を消した状態を、
+    「既定に任せる」という指定として読む）。
+    """
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        raise ValueError(f"{name} は整数で指定してください: {raw!r}")
+
+
+@dataclass(frozen=True)
+class CameraCaptureSettings:
+    """カメラ入力の要求解像度。
+
+    Configから切り出しているのは、setup_lines.py がライン設定に使うフレームを
+    検知ループと同じ解像度で掴む必要がある一方、Configが要求する
+    HOME_DIR / MODEL_PATH / ライン座標を必要としないため。パーサを1箇所に
+    保つことで、両者が別の既定値を持つ事故を防ぐ。
+    """
+
+    width: Optional[int]
+    height: Optional[int]
+    fourcc: Optional[str]
+
+    @classmethod
+    def from_env(cls, env_path: str = None) -> "CameraCaptureSettings":
+        """envから読み込む。未設定はNoneのまま返す。
+
+        0やデフォルト値で埋めないのは、「デバイス既定に任せる」という意思と
+        「明示的に指定した」を区別できなくするため。
+        """
+        if env_path:
+            load_dotenv(env_path)
+        else:
+            load_dotenv()
+
+        return cls(
+            width=_optional_int_env("CAMERA_WIDTH"),
+            height=_optional_int_env("CAMERA_HEIGHT"),
+            fourcc=os.getenv("CAMERA_FOURCC") or None,
+        )
+
+    def validation_errors(self) -> list:
+        """設定値の問題を文字列のリストで返す（Config.validate()と共有）。"""
+        errors = []
+
+        # 片方だけの指定を弾くのは、幅だけ指定してもドライバが対応する組み合わせへ
+        # 勝手に丸めるため、意図した画角にならないまま気づけないため。
+        if (self.width is None) != (self.height is None):
+            errors.append(
+                "CAMERA_WIDTHとCAMERA_HEIGHTは両方指定するか、両方省略してください"
+            )
+
+        for name, value in (("CAMERA_WIDTH", self.width), ("CAMERA_HEIGHT", self.height)):
+            if value is not None and value <= 0:
+                errors.append(f"{name}は正の整数である必要があります: {value}")
+
+        if self.fourcc is not None and len(self.fourcc) != 4:
+            errors.append(
+                f"CAMERA_FOURCCは4文字である必要があります(例: MJPG): {self.fourcc!r}"
+            )
+
+        return errors
 
 
 @dataclass
@@ -55,6 +127,29 @@ class Config:
     save_video: bool
     save_logs: bool
     show_display: bool
+    # アノテーション動画のエンコーダ。"auto"はNVENCがあれば使い、無ければCPU。
+    # cv2.VideoWriter(mp4v)のCPUエンコードは1280x720で約11.6ms/フレーム掛かり、
+    # NVENCなら約5.3msで済む（検知ループのフレーム予算に直接効く）。
+    video_encoder: str
+    # 録画を何MBごとに分けるか。0で分割しない。
+    # 分割の目的は、mp4のインデックス(moov atom)が終了時に書かれるため、
+    # 途中でプロセスが落ちるとそれまでの全録画が再生不能になるのを防ぐこと。
+    # 時間ではなくサイズを基準にしているのは、書き出しfpsが実効fpsと一致せず
+    # 時間指定が実時間とずれるのに対し、バイト数はずれないため。
+    video_segment_mb: int
+    # 残すセグメント数。0で無制限（古いものを消さない）。既定を無制限に
+    # しているのは、事後分析用の証跡を黙って消さないため。
+    video_max_segments: int
+
+    # カメラ入力の要求解像度（動画ファイル入力では使わない）
+    # 指定しないとデバイス既定で開く。Logitech C270は既定が640x480で、
+    # 1280x720を出せるのに使われない。ライン座標を別解像度のクリップで
+    # 設定していると座標が全てずれるため、実機では明示指定が要る。
+    camera_width: Optional[int]
+    camera_height: Optional[int]
+    # FOURCCを分けているのは、解像度だけ指定しても通らない組み合わせがあるため。
+    # C270のYUYVは640x480までで、1280x720はMJPGでしか出ない。
+    camera_fourcc: Optional[str]
 
     @classmethod
     def from_env(cls, env_path: str = None):
@@ -153,6 +248,12 @@ class Config:
         save_video = os.getenv("SAVE_VIDEO", "true").lower() == "true"
         save_logs = os.getenv("SAVE_LOGS", "true").lower() == "true"
         show_display = os.getenv("SHOW_DISPLAY", "false").lower() == "true"
+        video_encoder = os.getenv("VIDEO_ENCODER", "auto").lower()
+        video_segment_mb = int(os.getenv("VIDEO_SEGMENT_MB", "256"))
+        video_max_segments = int(os.getenv("VIDEO_MAX_SEGMENTS", "0"))
+
+        # カメラ入力の解像度。setup_lines.py と同じパーサを通す。
+        camera = CameraCaptureSettings.from_env(env_path)
 
         return cls(
             home_dir=home_dir,
@@ -170,7 +271,13 @@ class Config:
             method=method,
             save_video=save_video,
             save_logs=save_logs,
-            show_display=show_display
+            show_display=show_display,
+            video_encoder=video_encoder,
+            video_segment_mb=video_segment_mb,
+            video_max_segments=video_max_segments,
+            camera_width=camera.width,
+            camera_height=camera.height,
+            camera_fourcc=camera.fourcc
         )
 
     def validate(self):
@@ -203,6 +310,25 @@ class Config:
 
         if self.cleanup_threshold_sec < 0:
             errors.append(f"cleanup_threshold_secは0以上の値である必要があります: {self.cleanup_threshold_sec}")
+
+        # カメラ解像度のチェック（setup_lines.py と同じ検査を共有する）
+        errors.extend(CameraCaptureSettings(
+            width=self.camera_width,
+            height=self.camera_height,
+            fourcc=self.camera_fourcc,
+        ).validation_errors())
+
+        # エンコーダのチェック（使えるかどうかの判定は録画を開くときに行う）
+        if self.video_encoder not in ENCODER_CHOICES:
+            errors.append(
+                f"VIDEO_ENCODERは{'/'.join(ENCODER_CHOICES)}のいずれかです: "
+                f"{self.video_encoder!r}"
+            )
+
+        for name, value in (("VIDEO_SEGMENT_MB", self.video_segment_mb),
+                            ("VIDEO_MAX_SEGMENTS", self.video_max_segments)):
+            if value < 0:
+                errors.append(f"{name}は0以上である必要があります: {value}")
 
         # 処理方式のチェック
         if self.method != "hybrid":
